@@ -636,16 +636,15 @@ checksum = "edcd27d72f2f071c64249075f42e205ff93c9a4c5f6c6da53e79ed9f9832c285"
 
 [[package]]
 name = "img-converter-common"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
- "serde",
  "thiserror 2.0.20",
  "windows",
 ]
 
 [[package]]
 name = "img-converter-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "image",
  "image_dds",
@@ -663,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "img-converter-installer"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "img-converter-common",
  "windows",
@@ -673,7 +672,7 @@ dependencies = [
 
 [[package]]
 name = "img-converter-shell"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "img-converter-common",
  "windows",
@@ -683,7 +682,7 @@ dependencies = [
 
 [[package]]
 name = "img-converter-worker"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "img-converter-common",
  "img-converter-core",
@@ -1351,7 +1350,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
- "serde_derive",
 ]
 
 [[package]]

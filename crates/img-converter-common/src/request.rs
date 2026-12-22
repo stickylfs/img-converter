@@ -3,11 +3,10 @@ use crate::error::{ConversionError, ExitCode, FailureKind};
 use crate::format::ImageFormat;
 use crate::limits::DecodeLimits;
 use crate::policy::{CollisionPolicy, MetadataPolicy, TransparencyPolicy};
-use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// High-level request payload for converting one or more images.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ConversionRequest {
     /// List of input file paths.
     pub files: Vec<PathBuf>,
@@ -63,7 +62,7 @@ impl ConversionRequest {
 }
 
 /// Result of converting a single image file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct SingleFileResult {
     /// Source input path.
     pub input_path: PathBuf,
@@ -78,7 +77,6 @@ pub struct SingleFileResult {
     /// Technical error message if conversion failed.
     pub error: Option<String>,
     /// Category of the failure, for user-facing explanations.
-    #[serde(default)]
     pub failure: Option<FailureKind>,
 }
 
@@ -119,7 +117,7 @@ impl SingleFileResult {
 }
 
 /// Overall summary of a batch conversion job.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ConversionSummary {
     pub total: usize,
     pub successful: usize,

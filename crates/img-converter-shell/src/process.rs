@@ -1,3 +1,4 @@
+use crate::utils::{config, wide};
 use img_converter_common::ImageFormat;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -71,7 +72,7 @@ pub fn spawn_converter(files: &[PathBuf], target_format: ImageFormat) -> windows
 
     let converter_exe = get_converter_exe_path();
     if !converter_exe.exists() {
-        let lang = img_converter_common::IniConfig::load_or_default().resolved_language();
+        let lang = config().resolved_language();
         let folder = converter_exe
             .parent()
             .map(|p| p.display().to_string())
@@ -83,7 +84,7 @@ pub fn spawn_converter(files: &[PathBuf], target_format: ImageFormat) -> windows
     }
     let result = start_process(&converter_exe, files, target_format);
     if let Err(e) = &result {
-        let lang = img_converter_common::IniConfig::load_or_default().resolved_language();
+        let lang = config().resolved_language();
         show_error(lang.launch_failed(&e.message()));
     }
     result
@@ -92,7 +93,7 @@ pub fn spawn_converter(files: &[PathBuf], target_format: ImageFormat) -> windows
 /// Shows an error on its own thread, so Explorer's window stays responsive.
 fn show_error(text: String) {
     std::thread::spawn(move || {
-        let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let text = wide(&text);
         unsafe {
             MessageBoxW(
                 None,
@@ -111,13 +112,8 @@ fn start_process(
 ) -> windows_core::Result<()> {
     let cmd_line = build_command_line(converter_exe, files, target_format)
         .map_err(|_| windows_core::Error::from(windows::Win32::Foundation::E_FAIL))?;
-    let mut wide_cmd: Vec<u16> = cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
-    let app_name: Vec<u16> = converter_exe
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let mut wide_cmd = wide(&cmd_line);
+    let app_name = wide(&converter_exe.to_string_lossy());
 
     let startup_info = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,

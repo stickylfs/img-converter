@@ -10,7 +10,6 @@ publish = false
 description = "Formats, conversion rules, config.ini parser and i18n for img-converter"
 
 [dependencies]
-serde = { workspace = true }
 thiserror = { workspace = true }
 windows = { version = "0.58", features = [
     "Win32_Graphics_Imaging",

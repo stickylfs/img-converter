@@ -1,6 +1,7 @@
 use crate::color::linear_to_srgb_u8;
 use image::DynamicImage;
 use img_converter_common::ImageFormat;
+use std::borrow::Cow;
 
 /// Internal pixel color representation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,10 +23,7 @@ impl PixelFormat {
     }
 
     pub fn has_alpha(&self) -> bool {
-        match self {
-            PixelFormat::Rgba8 | PixelFormat::LumaA8 => true,
-            PixelFormat::Rgb8 | PixelFormat::Luma8 => false,
-        }
+        matches!(self, PixelFormat::Rgba8 | PixelFormat::LumaA8)
     }
 }
 
@@ -103,65 +101,75 @@ impl DecodedImage {
         self.format.has_alpha()
     }
 
-    /// Converts image pixels to standard RGBA8 format.
-    pub fn to_rgba8(&self) -> Vec<u8> {
-        match self.format {
-            PixelFormat::Rgba8 => self.pixels.clone(),
-            PixelFormat::Rgb8 => self
-                .pixels
+    /// Pixels as RGBA8 (borrowed when they already are).
+    pub fn to_rgba8(&self) -> Cow<'_, [u8]> {
+        let px = &self.pixels;
+        Cow::Owned(match self.format {
+            PixelFormat::Rgba8 => return Cow::Borrowed(px),
+            PixelFormat::Rgb8 => px
                 .chunks_exact(3)
                 .flat_map(|c| [c[0], c[1], c[2], 255])
                 .collect(),
-            PixelFormat::Luma8 => self.pixels.iter().flat_map(|&y| [y, y, y, 255]).collect(),
-            PixelFormat::LumaA8 => self
-                .pixels
+            PixelFormat::Luma8 => px.iter().flat_map(|&y| [y, y, y, 255]).collect(),
+            PixelFormat::LumaA8 => px
                 .chunks_exact(2)
                 .flat_map(|c| [c[0], c[0], c[0], c[1]])
                 .collect(),
-        }
+        })
     }
 
-    /// Converts image pixels to RGB8, discarding alpha if present (without compositing).
-    pub fn to_rgb8_raw(&self) -> Vec<u8> {
-        match self.format {
-            PixelFormat::Rgb8 => self.pixels.clone(),
-            PixelFormat::Rgba8 => self
-                .pixels
+    /// Pixels as RGB8 (borrowed when they already are), discarding alpha without compositing.
+    pub fn to_rgb8_raw(&self) -> Cow<'_, [u8]> {
+        let px = &self.pixels;
+        Cow::Owned(match self.format {
+            PixelFormat::Rgb8 => return Cow::Borrowed(px),
+            PixelFormat::Rgba8 => px
                 .chunks_exact(4)
                 .flat_map(|c| [c[0], c[1], c[2]])
                 .collect(),
-            PixelFormat::Luma8 => self.pixels.iter().flat_map(|&y| [y, y, y]).collect(),
-            PixelFormat::LumaA8 => self
-                .pixels
+            PixelFormat::Luma8 => px.iter().flat_map(|&y| [y, y, y]).collect(),
+            PixelFormat::LumaA8 => px
                 .chunks_exact(2)
                 .flat_map(|c| [c[0], c[0], c[0]])
                 .collect(),
-        }
+        })
     }
 
     /// Drops the alpha channel when every pixel is fully opaque (common for WIC,
     /// DDS and AVIF decoders that always return RGBA), so opaque sources do not
     /// produce needlessly larger outputs or trigger matte compositing.
     pub fn drop_opaque_alpha(&mut self) {
-        let opaque = match self.format {
-            PixelFormat::Rgba8 => self.pixels.chunks_exact(4).all(|c| c[3] == 255),
-            PixelFormat::LumaA8 => self.pixels.chunks_exact(2).all(|c| c[1] == 255),
-            PixelFormat::Rgb8 | PixelFormat::Luma8 => return,
-        };
-        if opaque {
-            self.pixels = match self.format {
-                PixelFormat::LumaA8 => self.pixels.chunks_exact(2).map(|c| c[0]).collect(),
-                _ => self.to_rgb8_raw(),
-            };
-            self.format = match self.format {
-                PixelFormat::LumaA8 => PixelFormat::Luma8,
-                _ => PixelFormat::Rgb8,
-            };
+        match self.format {
+            PixelFormat::Rgba8 if self.pixels.chunks_exact(4).all(|c| c[3] == 255) => {
+                shrink_pixels(&mut self.pixels, |[r, g, b, _]: [u8; 4]| [r, g, b]);
+                self.format = PixelFormat::Rgb8;
+            }
+            PixelFormat::LumaA8 if self.pixels.chunks_exact(2).all(|c| c[1] == 255) => {
+                shrink_pixels(&mut self.pixels, |[y, _]: [u8; 2]| [y]);
+                self.format = PixelFormat::Luma8;
+            }
+            _ => {}
         }
     }
 
     /// Returns an RGBA8 `image` crate buffer (used for resizing and GIF/ICO encoding).
     pub fn to_rgba_image(&self) -> Option<image::RgbaImage> {
-        image::RgbaImage::from_raw(self.width, self.height, self.to_rgba8())
+        image::RgbaImage::from_raw(self.width, self.height, self.to_rgba8().into_owned())
     }
+}
+
+/// Converts pixels in place to a smaller format, without a second image buffer.
+pub(crate) fn shrink_pixels<const FROM: usize, const TO: usize>(
+    pixels: &mut Vec<u8>,
+    convert: impl Fn([u8; FROM]) -> [u8; TO],
+) {
+    const { assert!(TO <= FROM) };
+    let count = pixels.len() / FROM;
+    for i in 0..count {
+        let mut pixel = [0u8; FROM];
+        pixel.copy_from_slice(&pixels[i * FROM..][..FROM]);
+        pixels[i * TO..][..TO].copy_from_slice(&convert(pixel));
+    }
+    pixels.truncate(count * TO);
+    pixels.shrink_to_fit();
 }

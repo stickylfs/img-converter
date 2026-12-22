@@ -70,6 +70,14 @@
 - Windows 10 or Windows 11 (x64, x86 or ARM64).
 - Use the installer that matches your Windows architecture: Explorer only loads extensions built for its own architecture.
 
+## Resource usage
+
+img-converter has no background process: at idle it uses **0% CPU and 0 MB of RAM**. The Explorer extension is only loaded when you open the right-click menu, and `img-converter.exe` runs only while a conversion is in progress.
+
+| CPU | RAM |
+| :--- | :--- |
+| 0% | 0 MB |
+
 ## Installation
 
 Download the installer from the [Releases](https://github.com/stickylfs/img-converter/releases) page and run it:

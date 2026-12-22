@@ -1,7 +1,5 @@
-use serde::{Deserialize, Serialize};
-
 /// Resource constraints to protect the system against malicious, corrupted, or bomb files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodeLimits {
     /// Maximum allowed image width in pixels. Default: 16,384.
     pub max_width: u32,

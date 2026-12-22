@@ -1,5 +1,4 @@
-use crate::codecs::{decode_with_image_crate, EncodeOptions};
-use crate::codecs::{ImageDecoder, ImageEncoder};
+use crate::codecs::{decode_with_image_crate, EncodeOptions, ImageDecoder, ImageEncoder};
 use crate::decoded::DecodedImage;
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat as ImgFmt, RgbaImage};
@@ -25,7 +24,7 @@ impl ImageEncoder for IcoCodec {
         })?;
 
         if options.ico_multi_resolution {
-            encode_multi_resolution(&pad_to_square(rgba))
+            encode_multi_resolution(pad_to_square(rgba))
         } else {
             encode_single(DynamicImage::ImageRgba8(rgba))
         }
@@ -70,8 +69,8 @@ fn pad_to_square(image: RgbaImage) -> RgbaImage {
 }
 
 /// Multi-resolution icon with one PNG-compressed layer per size.
-fn encode_multi_resolution(square: &RgbaImage) -> Result<Vec<u8>, ConversionError> {
-    let source = DynamicImage::ImageRgba8(square.clone());
+fn encode_multi_resolution(square: RgbaImage) -> Result<Vec<u8>, ConversionError> {
+    let source = DynamicImage::ImageRgba8(square);
     let mut frames: Vec<(u32, Vec<u8>)> = Vec::with_capacity(MULTI_RESOLUTION_SIZES.len());
 
     for &size in MULTI_RESOLUTION_SIZES {

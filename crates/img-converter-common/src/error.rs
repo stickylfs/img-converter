@@ -1,6 +1,5 @@
 use crate::codec_support::WindowsCodec;
 use crate::format::ImageFormat;
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Granular errors encountered during the conversion pipeline.
@@ -46,7 +45,7 @@ pub enum ConversionError {
 
 /// What went wrong, independent of the technical details: used to explain
 /// failures to the user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
     UnsupportedFormat,
     DisallowedConversion,

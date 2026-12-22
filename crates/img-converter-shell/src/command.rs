@@ -1,16 +1,16 @@
 use crate::enum_commands::create_enum_explorer_command;
 use crate::process::spawn_converter;
 use crate::utils::{
-    alloc_co_task_str, get_app_icon_bitmap, get_available_targets_for_files,
-    get_paths_from_item_array,
+    alloc_co_task_str, config, get_app_icon_bitmap, get_available_targets_for_files,
+    get_paths_from_item_array, is_same_selection, wide,
 };
-use img_converter_common::ImageFormat;
+use img_converter_common::{ImageFormat, IniConfig};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, PoisonError};
 use windows::Win32::Foundation::{
     BOOL, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, LPARAM, LRESULT, S_OK, WPARAM,
 };
@@ -44,27 +44,63 @@ pub enum SubCommandTarget {
     Configure,
 }
 
+/// Files selected in Explorer, shared by the root command and its submenu.
+pub type Selection = Arc<[PathBuf]>;
+
+/// One object with the interfaces of the modern menu (`IExplorerCommand`) and
+/// the classic one (`IShellExtInit` + `IContextMenu3`). Each interface pointer is
+/// the address of its vtable field.
 #[repr(C)]
 pub struct UnifiedShellExtension {
-    pub vtbl_explorer_command: *const IExplorerCommand_Vtbl,
-    pub vtbl_shell_ext_init: *const IShellExtInit_Vtbl,
-    pub vtbl_context_menu: *const IContextMenu3_Vtbl,
-    pub ref_count: AtomicU32,
-    pub target: Option<SubCommandTarget>,
-    pub selected_files: Mutex<Vec<PathBuf>>,
-    pub sub_commands: Mutex<Vec<ImageFormat>>,
+    vtbl_explorer_command: *const IExplorerCommand_Vtbl,
+    vtbl_shell_ext_init: *const IShellExtInit_Vtbl,
+    vtbl_context_menu: *const IContextMenu3_Vtbl,
+    ref_count: AtomicU32,
+    /// `None` for the root command.
+    target: Option<SubCommandTarget>,
+    selected_files: Mutex<Selection>,
+    sub_commands: Mutex<Vec<ImageFormat>>,
 }
 
-// -----------------------------------------------------------------------------
-// Vtables
-// -----------------------------------------------------------------------------
+/// The object an interface pointer belongs to.
+macro_rules! object {
+    ($this:expr, $field:ident) => {
+        $this
+            .cast::<u8>()
+            .sub(std::mem::offset_of!(UnifiedShellExtension, $field))
+            .cast::<UnifiedShellExtension>()
+    };
+}
+
+/// `IUnknown` methods of the interface whose vtable is stored in `$field`.
+macro_rules! unknown_vtbl {
+    ($field:ident) => {{
+        unsafe extern "system" fn query_interface(
+            this: *mut c_void,
+            riid: *const GUID,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            unified_query_interface(object!(this, $field), riid, ppv)
+        }
+        unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+            (*object!(this, $field))
+                .ref_count
+                .fetch_add(1, Ordering::Relaxed)
+                + 1
+        }
+        unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+            unified_release(object!(this, $field))
+        }
+        windows_core::IUnknown_Vtbl {
+            QueryInterface: query_interface,
+            AddRef: add_ref,
+            Release: release,
+        }
+    }};
+}
 
 static EXPLORER_COMMAND_VTBL: IExplorerCommand_Vtbl = IExplorerCommand_Vtbl {
-    base__: windows_core::IUnknown_Vtbl {
-        QueryInterface: explorer_cmd_query_interface,
-        AddRef: explorer_cmd_add_ref,
-        Release: explorer_cmd_release,
-    },
+    base__: unknown_vtbl!(vtbl_explorer_command),
     GetTitle: cmd_get_title,
     GetIcon: cmd_get_icon,
     GetToolTip: cmd_get_tooltip,
@@ -76,22 +112,14 @@ static EXPLORER_COMMAND_VTBL: IExplorerCommand_Vtbl = IExplorerCommand_Vtbl {
 };
 
 static SHELL_EXT_INIT_VTBL: IShellExtInit_Vtbl = IShellExtInit_Vtbl {
-    base__: windows_core::IUnknown_Vtbl {
-        QueryInterface: shell_ext_init_query_interface,
-        AddRef: shell_ext_init_add_ref,
-        Release: shell_ext_init_release,
-    },
+    base__: unknown_vtbl!(vtbl_shell_ext_init),
     Initialize: shell_ext_initialize,
 };
 
 static CONTEXT_MENU_VTBL: IContextMenu3_Vtbl = IContextMenu3_Vtbl {
     base__: IContextMenu2_Vtbl {
         base__: IContextMenu_Vtbl {
-            base__: windows_core::IUnknown_Vtbl {
-                QueryInterface: context_menu_query_interface,
-                AddRef: context_menu_add_ref,
-                Release: context_menu_release,
-            },
+            base__: unknown_vtbl!(vtbl_context_menu),
             QueryContextMenu: context_menu_query_context_menu,
             InvokeCommand: context_menu_invoke_command,
             GetCommandString: context_menu_get_command_string,
@@ -101,55 +129,61 @@ static CONTEXT_MENU_VTBL: IContextMenu3_Vtbl = IContextMenu3_Vtbl {
     HandleMenuMsg2: context_menu_handle_menu_msg2,
 };
 
-static GLOBAL_SELECTED_FILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Last selection seen by any root command: Explorer may query a new object
+/// without passing it.
+static GLOBAL_SELECTED_FILES: Mutex<Option<Selection>> = Mutex::new(None);
 
-// -----------------------------------------------------------------------------
-// Construction & Global QueryInterface
-// -----------------------------------------------------------------------------
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 impl UnifiedShellExtension {
-    pub fn new(
-        target: Option<SubCommandTarget>,
-        selected_files: Vec<PathBuf>,
-    ) -> *mut UnifiedShellExtension {
-        crate::inc_object_count();
-        let obj = Box::new(UnifiedShellExtension {
-            vtbl_explorer_command: &EXPLORER_COMMAND_VTBL,
-            vtbl_shell_ext_init: &SHELL_EXT_INIT_VTBL,
-            vtbl_context_menu: &CONTEXT_MENU_VTBL,
-            ref_count: AtomicU32::new(1),
-            target,
-            selected_files: Mutex::new(selected_files),
-            sub_commands: Mutex::new(Vec::new()),
-        });
-        Box::into_raw(obj)
+    fn selection(&self) -> Selection {
+        lock(&self.selected_files).clone()
+    }
+
+    /// The files in `items`, or the ones already known when it is empty.
+    unsafe fn update_selection(&self, items: Option<&IShellItemArray>) -> Selection {
+        let known = self.selection();
+        // Explorer passes the same items to every submenu entry.
+        if items.is_some_and(|items| is_same_selection(items, &known)) {
+            return known;
+        }
+        let files = get_paths_from_item_array(items);
+        if files.is_empty() {
+            return known;
+        }
+        let files = Selection::from(files);
+        *lock(&self.selected_files) = files.clone();
+        files
     }
 }
 
 pub unsafe fn create_unified_extension(
     target: Option<SubCommandTarget>,
+    files: Selection,
     riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    create_unified_extension_with_files(target, &[], riid, ppv)
-}
-
-pub unsafe fn create_unified_extension_with_files(
-    target: Option<SubCommandTarget>,
-    files: &[PathBuf],
-    riid: *const GUID,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    let obj = UnifiedShellExtension::new(target, files.to_vec());
+    crate::inc_object_count();
+    let obj = Box::into_raw(Box::new(UnifiedShellExtension {
+        vtbl_explorer_command: &EXPLORER_COMMAND_VTBL,
+        vtbl_shell_ext_init: &SHELL_EXT_INIT_VTBL,
+        vtbl_context_menu: &CONTEXT_MENU_VTBL,
+        ref_count: AtomicU32::new(1),
+        target,
+        selected_files: Mutex::new(files),
+        sub_commands: Mutex::new(Vec::new()),
+    }));
     let hr = unified_query_interface(obj, riid, ppv);
     unified_release(obj);
     hr
 }
 
-pub fn open_config_file() {
-    let config_path = img_converter_common::IniConfig::config_path();
+fn open_config_file() {
+    let config_path = IniConfig::config_path();
     if !config_path.exists() {
-        let _ = img_converter_common::IniConfig::load_or_default();
+        let _ = IniConfig::load_or_default();
     }
     let _ = Command::new("notepad.exe").arg(&config_path).spawn();
 }
@@ -163,29 +197,19 @@ unsafe fn unified_query_interface(
         return E_POINTER;
     }
     *ppv = std::ptr::null_mut();
-
-    let iid = *riid;
-
     // Only interfaces whose vtable layout is actually implemented may be returned.
-    if iid == IUnknown::IID || iid == IExplorerCommand::IID {
-        (*this).ref_count.fetch_add(1, Ordering::Relaxed);
-        *ppv = &mut (*this).vtbl_explorer_command as *mut _ as *mut c_void;
-        S_OK
+    let iid = *riid;
+    *ppv = if iid == IUnknown::IID || iid == IExplorerCommand::IID {
+        (&raw mut (*this).vtbl_explorer_command).cast()
     } else if iid == IShellExtInit::IID {
-        (*this).ref_count.fetch_add(1, Ordering::Relaxed);
-        *ppv = &mut (*this).vtbl_shell_ext_init as *mut _ as *mut c_void;
-        S_OK
-    } else if iid == IContextMenu::IID || iid == IContextMenu2::IID || iid == IContextMenu3::IID {
-        (*this).ref_count.fetch_add(1, Ordering::Relaxed);
-        *ppv = &mut (*this).vtbl_context_menu as *mut _ as *mut c_void;
-        S_OK
+        (&raw mut (*this).vtbl_shell_ext_init).cast()
+    } else if [IContextMenu::IID, IContextMenu2::IID, IContextMenu3::IID].contains(&iid) {
+        (&raw mut (*this).vtbl_context_menu).cast()
     } else {
-        E_NOINTERFACE
-    }
-}
-
-unsafe fn unified_add_ref(this: *mut UnifiedShellExtension) -> u32 {
-    (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1
+        return E_NOINTERFACE;
+    };
+    (*this).ref_count.fetch_add(1, Ordering::Relaxed);
+    S_OK
 }
 
 unsafe fn unified_release(this: *mut UnifiedShellExtension) -> u32 {
@@ -197,84 +221,21 @@ unsafe fn unified_release(this: *mut UnifiedShellExtension) -> u32 {
     count
 }
 
-// -----------------------------------------------------------------------------
-// Vtable Thunks (ExplorerCommand)
-// -----------------------------------------------------------------------------
-
-unsafe extern "system" fn explorer_cmd_query_interface(
-    this: *mut c_void,
-    riid: *const GUID,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    // The IExplorerCommand vtable is the first field, so `this` is the object itself.
-    unified_query_interface(this as *mut UnifiedShellExtension, riid, ppv)
+/// Borrows an interface pointer owned by the caller.
+unsafe fn borrow<T: Interface>(ptr: *mut c_void) -> Option<ManuallyDrop<T>> {
+    (!ptr.is_null()).then(|| ManuallyDrop::new(T::from_raw(ptr)))
 }
 
-unsafe extern "system" fn explorer_cmd_add_ref(this: *mut c_void) -> u32 {
-    let obj = this as *mut UnifiedShellExtension;
-    unified_add_ref(obj)
+/// Returns a string to the caller, which frees it with `CoTaskMemFree`.
+unsafe fn return_string(out: *mut PWSTR, text: &str) -> HRESULT {
+    match alloc_co_task_str(text) {
+        Ok(pwstr) => {
+            *out = pwstr;
+            S_OK
+        }
+        Err(hr) => hr,
+    }
 }
-
-unsafe extern "system" fn explorer_cmd_release(this: *mut c_void) -> u32 {
-    let obj = this as *mut UnifiedShellExtension;
-    unified_release(obj)
-}
-
-// -----------------------------------------------------------------------------
-// Vtable Thunks (ShellExtInit)
-// -----------------------------------------------------------------------------
-
-unsafe extern "system" fn shell_ext_init_query_interface(
-    this: *mut c_void,
-    riid: *const GUID,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    let offset = std::mem::offset_of!(UnifiedShellExtension, vtbl_shell_ext_init);
-    let obj = (this as *mut u8).sub(offset) as *mut UnifiedShellExtension;
-    unified_query_interface(obj, riid, ppv)
-}
-
-unsafe extern "system" fn shell_ext_init_add_ref(this: *mut c_void) -> u32 {
-    let offset = std::mem::offset_of!(UnifiedShellExtension, vtbl_shell_ext_init);
-    let obj = (this as *mut u8).sub(offset) as *mut UnifiedShellExtension;
-    unified_add_ref(obj)
-}
-
-unsafe extern "system" fn shell_ext_init_release(this: *mut c_void) -> u32 {
-    let offset = std::mem::offset_of!(UnifiedShellExtension, vtbl_shell_ext_init);
-    let obj = (this as *mut u8).sub(offset) as *mut UnifiedShellExtension;
-    unified_release(obj)
-}
-
-// -----------------------------------------------------------------------------
-// Vtable Thunks (ContextMenu)
-// -----------------------------------------------------------------------------
-
-unsafe extern "system" fn context_menu_query_interface(
-    this: *mut c_void,
-    riid: *const GUID,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    let offset = std::mem::offset_of!(UnifiedShellExtension, vtbl_context_menu);
-    let obj = (this as *mut u8).sub(offset) as *mut UnifiedShellExtension;
-    unified_query_interface(obj, riid, ppv)
-}
-
-unsafe extern "system" fn context_menu_add_ref(this: *mut c_void) -> u32 {
-    let offset = std::mem::offset_of!(UnifiedShellExtension, vtbl_context_menu);
-    let obj = (this as *mut u8).sub(offset) as *mut UnifiedShellExtension;
-    unified_add_ref(obj)
-}
-
-unsafe extern "system" fn context_menu_release(this: *mut c_void) -> u32 {
-    let offset = std::mem::offset_of!(UnifiedShellExtension, vtbl_context_menu);
-    let obj = (this as *mut u8).sub(offset) as *mut UnifiedShellExtension;
-    unified_release(obj)
-}
-
-// -----------------------------------------------------------------------------
-// IExplorerCommand Implementation
-// -----------------------------------------------------------------------------
 
 unsafe extern "system" fn cmd_get_title(
     this: *mut c_void,
@@ -284,42 +245,20 @@ unsafe extern "system" fn cmd_get_title(
     if ppsz_name.is_null() {
         return E_POINTER;
     }
-    let config = img_converter_common::IniConfig::load_or_default();
-    let lang = config.resolved_language();
-
-    let obj = this as *mut UnifiedShellExtension;
-    let title_str = match (*obj).target {
+    let obj = &*object!(this, vtbl_explorer_command);
+    match obj.target {
         None => {
-            let mut count = 0usize;
-            if !psi_item_array.is_null() {
-                let item_array = ManuallyDrop::new(std::mem::transmute_copy::<
-                    *mut c_void,
-                    IShellItemArray,
-                >(&psi_item_array));
-                let paths = get_paths_from_item_array(Some(&item_array));
-                if !paths.is_empty() {
-                    count = paths.len();
-                    if let Ok(mut guard) = (*obj).selected_files.lock() {
-                        *guard = paths;
-                    }
-                }
-            }
-            if count == 0 {
-                if let Ok(guard) = (*obj).selected_files.lock() {
-                    count = guard.len();
-                }
-            }
-            lang.convert_title(count)
+            let items = borrow::<IShellItemArray>(psi_item_array);
+            let count = obj.update_selection(items.as_deref()).len();
+            return_string(
+                ppsz_name,
+                &config().resolved_language().convert_title(count),
+            )
         }
-        Some(SubCommandTarget::Format(fmt)) => fmt.display_name().to_string(),
-        Some(SubCommandTarget::Configure) => lang.configure_title().to_string(),
-    };
-    match alloc_co_task_str(&title_str) {
-        Ok(pwstr) => {
-            *ppsz_name = pwstr;
-            S_OK
+        Some(SubCommandTarget::Format(format)) => return_string(ppsz_name, format.display_name()),
+        Some(SubCommandTarget::Configure) => {
+            return_string(ppsz_name, config().resolved_language().configure_title())
         }
-        Err(hr) => hr,
     }
 }
 
@@ -331,22 +270,18 @@ unsafe extern "system" fn cmd_get_icon(
     if ppsz_icon.is_null() {
         return E_POINTER;
     }
-    let obj = this as *mut UnifiedShellExtension;
-    if (*obj).target.is_none() {
-        let dir = crate::module_dir().unwrap_or_else(crate::default_install_dir);
-        let ico_path = dir.join("app.ico");
-        let icon = if ico_path.exists() {
-            ico_path.display().to_string()
-        } else {
-            format!("{},0", dir.join("img-converter.exe").display())
-        };
-        if let Ok(pwstr) = alloc_co_task_str(&icon) {
-            *ppsz_icon = pwstr;
-            return S_OK;
-        }
+    *ppsz_icon = PWSTR::null();
+    if (*object!(this, vtbl_explorer_command)).target.is_some() {
+        return E_NOTIMPL;
     }
-    *ppsz_icon = PWSTR(std::ptr::null_mut());
-    E_NOTIMPL
+    let dir = crate::module_dir().unwrap_or_else(crate::default_install_dir);
+    let ico_path = dir.join("app.ico");
+    if ico_path.exists() {
+        return_string(ppsz_icon, &ico_path.display().to_string())
+    } else {
+        let exe = dir.join("img-converter.exe");
+        return_string(ppsz_icon, &format!("{},0", exe.display()))
+    }
 }
 
 unsafe extern "system" fn cmd_get_tooltip(
@@ -357,22 +292,13 @@ unsafe extern "system" fn cmd_get_tooltip(
     if ppsz_infotip.is_null() {
         return E_POINTER;
     }
-    let config = img_converter_common::IniConfig::load_or_default();
-    let lang = config.resolved_language();
-
-    let obj = this as *mut UnifiedShellExtension;
-    let tip = match (*obj).target {
+    let lang = config().resolved_language();
+    let tip = match (*object!(this, vtbl_explorer_command)).target {
         None => lang.root_tooltip(),
-        Some(SubCommandTarget::Format(fmt)) => fmt.display_name(),
+        Some(SubCommandTarget::Format(format)) => format.display_name(),
         Some(SubCommandTarget::Configure) => lang.configure_tooltip(),
     };
-    match alloc_co_task_str(tip) {
-        Ok(pwstr) => {
-            *ppsz_infotip = pwstr;
-            S_OK
-        }
-        Err(hr) => hr,
-    }
+    return_string(ppsz_infotip, tip)
 }
 
 unsafe extern "system" fn cmd_get_canonical_name(
@@ -396,53 +322,23 @@ unsafe extern "system" fn cmd_get_state(
         return E_POINTER;
     }
 
-    let obj = this as *mut UnifiedShellExtension;
-    let items: Option<ManuallyDrop<IShellItemArray>> = if !psi_item_array.is_null() {
-        Some(ManuallyDrop::new(std::mem::transmute_copy(&psi_item_array)))
-    } else {
-        None
+    let obj = &*object!(this, vtbl_explorer_command);
+    let visible = obj.target == Some(SubCommandTarget::Configure) || {
+        let items = borrow::<IShellItemArray>(psi_item_array);
+        let mut files = obj.update_selection(items.as_deref());
+        if !files.is_empty() {
+            *lock(&GLOBAL_SELECTED_FILES) = Some(files.clone());
+        } else if let Some(last) = &*lock(&GLOBAL_SELECTED_FILES) {
+            files = last.clone();
+        }
+        let available = get_available_targets_for_files(&files);
+        match obj.target {
+            Some(SubCommandTarget::Format(format)) => available.contains(&format),
+            _ => !available.is_empty(),
+        }
     };
-
-    let item_array_ref = items.as_deref();
-    let mut paths = get_paths_from_item_array(item_array_ref);
-    if !paths.is_empty() {
-        if let Ok(mut guard) = (*obj).selected_files.lock() {
-            *guard = paths.clone();
-        }
-        if let Ok(mut global) = GLOBAL_SELECTED_FILES.lock() {
-            *global = paths.clone();
-        }
-    } else {
-        if let Ok(guard) = (*obj).selected_files.lock() {
-            paths = guard.clone();
-        }
-        if paths.is_empty() {
-            if let Ok(guard) = GLOBAL_SELECTED_FILES.lock() {
-                paths = guard.clone();
-            }
-        }
-    }
-    let available = get_available_targets_for_files(&paths);
-
-    match (*obj).target {
-        None => {
-            if available.is_empty() {
-                *pdw_cmd_state = ECS_HIDDEN.0 as u32;
-            } else {
-                *pdw_cmd_state = ECS_ENABLED.0 as u32;
-            }
-        }
-        Some(SubCommandTarget::Format(fmt)) => {
-            if available.contains(&fmt) {
-                *pdw_cmd_state = ECS_ENABLED.0 as u32;
-            } else {
-                *pdw_cmd_state = ECS_HIDDEN.0 as u32;
-            }
-        }
-        Some(SubCommandTarget::Configure) => {
-            *pdw_cmd_state = ECS_ENABLED.0 as u32;
-        }
-    }
+    let state = if visible { ECS_ENABLED } else { ECS_HIDDEN };
+    *pdw_cmd_state = state.0 as u32;
     S_OK
 }
 
@@ -451,40 +347,25 @@ unsafe extern "system" fn cmd_invoke(
     psi_item_array: *mut c_void,
     _pbc: *mut c_void,
 ) -> HRESULT {
-    let obj = this as *mut UnifiedShellExtension;
-    let Some(target) = (*obj).target else {
-        return S_OK;
-    };
-
-    match target {
-        SubCommandTarget::Configure => {
+    let obj = &*object!(this, vtbl_explorer_command);
+    match obj.target {
+        None => S_OK,
+        Some(SubCommandTarget::Configure) => {
             open_config_file();
             S_OK
         }
-        SubCommandTarget::Format(fmt) => {
-            let items: Option<ManuallyDrop<IShellItemArray>> = if !psi_item_array.is_null() {
-                Some(ManuallyDrop::new(std::mem::transmute_copy(&psi_item_array)))
+        Some(SubCommandTarget::Format(format)) => {
+            // Always read the items passed for the conversion itself, and never fall
+            // back to the process-wide selection: it may belong to another Explorer
+            // window and would convert the wrong files.
+            let items = borrow::<IShellItemArray>(psi_item_array);
+            let files = get_paths_from_item_array(items.as_deref());
+            let result = if files.is_empty() {
+                spawn_converter(&obj.selection(), format)
             } else {
-                None
+                spawn_converter(&files, format)
             };
-
-            let item_array_ref = items.as_deref();
-            let mut paths = get_paths_from_item_array(item_array_ref);
-            // Never fall back to the process-wide selection here: it may belong to
-            // another Explorer window and would convert the wrong files.
-            if paths.is_empty() {
-                if let Ok(guard) = (*obj).selected_files.lock() {
-                    paths = guard.clone();
-                }
-            }
-            if paths.is_empty() {
-                return S_OK;
-            }
-
-            match spawn_converter(&paths, fmt) {
-                Ok(_) => S_OK,
-                Err(e) => e.code(),
-            }
+            result.map_or_else(|e| e.code(), |()| S_OK)
         }
     }
 }
@@ -493,12 +374,13 @@ unsafe extern "system" fn cmd_get_flags(this: *mut c_void, pdw_flags: *mut u32) 
     if pdw_flags.is_null() {
         return E_POINTER;
     }
-    let obj = this as *mut UnifiedShellExtension;
-    if (*obj).target.is_none() {
-        *pdw_flags = ECF_HASSUBCOMMANDS.0 as u32;
+    let is_root = (*object!(this, vtbl_explorer_command)).target.is_none();
+    let flags = if is_root {
+        ECF_HASSUBCOMMANDS
     } else {
-        *pdw_flags = ECF_DEFAULT.0 as u32;
-    }
+        ECF_DEFAULT
+    };
+    *pdw_flags = flags.0 as u32;
     S_OK
 }
 
@@ -511,44 +393,25 @@ unsafe extern "system" fn cmd_enum_sub_commands(
     }
     *pp_enum = std::ptr::null_mut();
 
-    let obj = this as *mut UnifiedShellExtension;
-    if (*obj).target.is_some() {
+    let obj = &*object!(this, vtbl_explorer_command);
+    if obj.target.is_some() {
         return E_NOTIMPL;
     }
 
-    let config = img_converter_common::IniConfig::load_or_default();
-    let mut all_outputs: Vec<SubCommandTarget> = ImageFormat::OUTPUT_FORMATS
+    let config = config();
+    let targets = ImageFormat::OUTPUT_FORMATS
         .iter()
-        .filter(|&&fmt| config.is_format_enabled(fmt))
-        .map(|&fmt| SubCommandTarget::Format(fmt))
+        .filter(|&&format| config.is_format_enabled(format))
+        .map(|&format| SubCommandTarget::Format(format))
+        .chain([SubCommandTarget::Configure])
         .collect();
-    all_outputs.push(SubCommandTarget::Configure);
 
-    let parent_files = (*obj)
-        .selected_files
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    let files_to_pass = if !parent_files.is_empty() {
-        parent_files
-    } else {
-        GLOBAL_SELECTED_FILES
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
-    };
-
-    create_enum_explorer_command(
-        all_outputs,
-        files_to_pass,
-        &IEnumExplorerCommand::IID,
-        pp_enum,
-    )
+    let mut files = obj.selection();
+    if files.is_empty() {
+        files = lock(&GLOBAL_SELECTED_FILES).clone().unwrap_or(files);
+    }
+    create_enum_explorer_command(targets, files, &IEnumExplorerCommand::IID, pp_enum)
 }
-
-// -----------------------------------------------------------------------------
-// IShellExtInit & IContextMenu Implementation (Classic Context Menu)
-// -----------------------------------------------------------------------------
 
 unsafe extern "system" fn shell_ext_initialize(
     this: *mut c_void,
@@ -557,17 +420,9 @@ unsafe extern "system" fn shell_ext_initialize(
     _hkey_prog_id: windows::Win32::System::Registry::HKEY,
 ) -> HRESULT {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if pdtobj.is_null() {
+        let Some(data_obj) = borrow::<IDataObject>(pdtobj) else {
             return E_INVALIDARG;
-        }
-
-        let offset = std::mem::offset_of!(UnifiedShellExtension, vtbl_shell_ext_init);
-        let obj = (this as *mut u8).sub(offset) as *mut UnifiedShellExtension;
-
-        // Use ManuallyDrop to avoid decrementing the caller's IDataObject refcount!
-        let data_obj = ManuallyDrop::new(std::mem::transmute_copy::<*mut c_void, IDataObject>(
-            &pdtobj,
-        ));
+        };
 
         let format_etc = FORMATETC {
             cfFormat: CF_HDROP_ID,
@@ -606,10 +461,7 @@ unsafe extern "system" fn shell_ext_initialize(
         let _ = GlobalUnlock(hglobal);
         ReleaseStgMedium(&mut medium);
 
-        if let Ok(mut files_guard) = (*obj).selected_files.lock() {
-            *files_guard = paths;
-        }
-
+        *lock(&(*object!(this, vtbl_shell_ext_init)).selected_files) = paths.into();
         S_OK
     }));
 
@@ -629,97 +481,64 @@ unsafe extern "system" fn context_menu_query_context_menu(
             return S_OK;
         }
 
-        let offset = std::mem::offset_of!(UnifiedShellExtension, vtbl_context_menu);
-        let obj = (this as *mut u8).sub(offset) as *mut UnifiedShellExtension;
-
-        let files = (*obj)
-            .selected_files
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let obj = &*object!(this, vtbl_context_menu);
+        let files = obj.selection();
         let targets = get_available_targets_for_files(&files);
         if targets.is_empty() {
             return S_OK;
         }
-
-        if let Ok(mut subs) = (*obj).sub_commands.lock() {
-            *subs = targets.clone();
-        }
-
-        let h_sub_menu = match CreatePopupMenu() {
-            Ok(m) => m,
-            Err(_) => return E_FAIL,
+        let Ok(submenu) = CreatePopupMenu() else {
+            return E_FAIL;
         };
 
-        // 1. Format conversion options (PNG, JPEG, WEBP, AVIF)
-        for (idx, target) in targets.iter().enumerate() {
-            let name = target.display_name();
-            let mut wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let insert = |menu: HMENU, index: u32, text: &str, mut item: MENUITEMINFOW| {
+            let mut text = wide(text);
+            item.cbSize = std::mem::size_of::<MENUITEMINFOW>() as u32;
+            item.dwTypeData = PWSTR(text.as_mut_ptr());
+            let _ = InsertMenuItemW(menu, index, true, &item);
+        };
+        let command = |id: usize| MENUITEMINFOW {
+            fMask: MIIM_STRING | MIIM_ID,
+            wID: id_cmd_first + id as u32,
+            ..Default::default()
+        };
 
-            let item = MENUITEMINFOW {
-                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                fMask: MIIM_STRING | MIIM_ID,
-                wID: id_cmd_first + (idx as u32),
-                dwTypeData: PWSTR(wide_name.as_mut_ptr()),
-                ..Default::default()
-            };
-
-            let _ = InsertMenuItemW(h_sub_menu, idx as u32, true, &item);
+        let count = targets.len();
+        let lang = config().resolved_language();
+        for (id, target) in targets.iter().enumerate() {
+            insert(submenu, id as u32, target.display_name(), command(id));
         }
-
-        // 2. Menu separator
-        let sep_item = MENUITEMINFOW {
-            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+        let separator = MENUITEMINFOW {
             fMask: MIIM_FTYPE,
             fType: MFT_SEPARATOR,
             ..Default::default()
         };
-        let _ = InsertMenuItemW(h_sub_menu, targets.len() as u32, true, &sep_item);
+        insert(submenu, count as u32, "", separator);
+        insert(
+            submenu,
+            count as u32 + 1,
+            lang.configure_title(),
+            command(count),
+        );
 
-        // 3. Configure option
-        let config = img_converter_common::IniConfig::load_or_default();
-        let lang = config.resolved_language();
-
-        let mut conf_title: Vec<u16> = lang
-            .configure_title()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let conf_item = MENUITEMINFOW {
-            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-            fMask: MIIM_STRING | MIIM_ID,
-            wID: id_cmd_first + (targets.len() as u32),
-            dwTypeData: PWSTR(conf_title.as_mut_ptr()),
-            ..Default::default()
-        };
-        let _ = InsertMenuItemW(h_sub_menu, (targets.len() + 1) as u32, true, &conf_item);
-
-        let root_title_str = lang.convert_title(files.len());
-        let mut root_title: Vec<u16> = root_title_str
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let icon_hbmp = get_app_icon_bitmap();
         // The submenu parent needs no command ID (assigning one would collide with
         // the first format item).
-        let mut fmask = MIIM_STRING | MIIM_SUBMENU;
-        if !icon_hbmp.0.is_null() {
-            fmask |= MIIM_BITMAP;
-        }
-
-        let root_item = MENUITEMINFOW {
-            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-            fMask: fmask,
-            hSubMenu: h_sub_menu,
-            hbmpItem: icon_hbmp,
-            dwTypeData: PWSTR(root_title.as_mut_ptr()),
+        let icon = get_app_icon_bitmap();
+        let mut root = MENUITEMINFOW {
+            fMask: MIIM_STRING | MIIM_SUBMENU,
+            hSubMenu: submenu,
+            hbmpItem: icon,
             ..Default::default()
         };
+        if !icon.0.is_null() {
+            root.fMask |= MIIM_BITMAP;
+        }
+        insert(hmenu, index_menu, &lang.convert_title(files.len()), root);
 
-        let _ = InsertMenuItemW(hmenu, index_menu, true, &root_item);
+        *lock(&obj.sub_commands) = targets;
 
-        // We reserved (targets.len() + 1) IDs (formats + configure)
-        windows_core::HRESULT(((targets.len() + 1) as i32) & 0xFFFF)
+        // Number of command IDs used (formats + configure).
+        HRESULT(((count + 1) as i32) & 0xFFFF)
     }));
 
     result.unwrap_or(E_FAIL)
@@ -734,40 +553,26 @@ unsafe extern "system" fn context_menu_invoke_command(
             return E_INVALIDARG;
         }
 
-        let offset = std::mem::offset_of!(UnifiedShellExtension, vtbl_context_menu);
-        let obj = (this as *mut u8).sub(offset) as *mut UnifiedShellExtension;
-
-        let verb = (*pici).lpVerb.0 as usize;
-        if verb > 0xFFFF {
+        // Above 0xFFFF it is a pointer to a verb name, not a command ID.
+        let id = (*pici).lpVerb.0 as usize;
+        if id > 0xFFFF {
             return E_NOTIMPL;
         }
 
-        let item_offset = verb;
-        let subs = (*obj)
-            .sub_commands
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-
-        if item_offset == subs.len() {
-            // User clicked "Configure..."
-            open_config_file();
-            return S_OK;
-        }
-
-        if item_offset < subs.len() {
-            let target = subs[item_offset];
-            let files = (*obj)
-                .selected_files
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            match spawn_converter(&files, target) {
-                Ok(_) => S_OK,
-                Err(e) => e.code(),
+        let obj = &*object!(this, vtbl_context_menu);
+        let (count, target) = {
+            let formats = lock(&obj.sub_commands);
+            (formats.len(), formats.get(id).copied())
+        };
+        match target {
+            Some(format) => {
+                spawn_converter(&obj.selection(), format).map_or_else(|e| e.code(), |()| S_OK)
             }
-        } else {
-            E_FAIL
+            None if id == count => {
+                open_config_file();
+                S_OK
+            }
+            None => E_FAIL,
         }
     }));
 

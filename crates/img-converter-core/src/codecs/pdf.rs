@@ -3,12 +3,20 @@ use crate::codecs::{check_decoded, EncodeOptions, ImageDecoder, ImageEncoder};
 use crate::decoded::DecodedImage;
 use img_converter_common::{ConversionError, DecodeLimits, ImageFormat, MetadataPolicy};
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref};
+use windows::Data::Pdf::{PdfPage, PdfPageRenderOptions};
+use windows::Graphics::Imaging::BitmapEncoder;
+use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
 
 /// Resolution at which images are placed on PDF pages (pixels per inch).
 const IMAGE_PLACEMENT_DPI: f32 = 300.0;
 
 /// JPEG quality used for images embedded in generated PDFs.
 const EMBEDDED_JPEG_QUALITY: u8 = 95;
+
+/// Larger PDF pages are transferred compressed, to limit memory use.
+const MAX_BMP_PIXELS: u64 = 40_000_000;
+
+const READ_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// Incrementally builds a PDF with one image per page, so large batches only
 /// keep the compressed page data in memory.
@@ -111,7 +119,7 @@ impl PdfBuilder {
 pub struct PdfCodec;
 
 impl PdfCodec {
-    /// Renders every page at `dpi` and hands each one to `on_page(index, total, page)`
+    /// Renders the first `max_pages` pages at `dpi` and hands each one to `on_page(index, total, page)`
     /// as soon as it is ready. Pages that would exceed `limits` are rendered at a
     /// proportionally lower resolution instead of failing.
     ///
@@ -120,6 +128,7 @@ impl PdfCodec {
     pub fn render_pages<F>(
         bytes: &[u8],
         dpi: u32,
+        max_pages: usize,
         limits: &DecodeLimits,
         mut on_page: F,
     ) -> Result<usize, ConversionError>
@@ -130,7 +139,7 @@ impl PdfCodec {
             .check_file_size(bytes.len() as u64)
             .map_err(ConversionError::LimitExceeded)?;
 
-        let rendered = Self::render_pages_winrt(bytes, dpi, limits, &mut on_page);
+        let rendered = Self::render_pages_winrt(bytes, dpi, max_pages, limits, &mut on_page);
         match rendered {
             Ok(count) if count > 0 => return Ok(count),
             // A callback error (e.g. disk full) must not trigger the fallback.
@@ -138,7 +147,7 @@ impl PdfCodec {
             _ => {}
         }
 
-        let count = Self::extract_embedded_images(bytes, limits, &mut on_page)?;
+        let count = Self::extract_embedded_images(bytes, max_pages, limits, &mut on_page)?;
         if count == 0 {
             return Err(ConversionError::DecodeError(
                 "No renderable pages found in PDF document".to_string(),
@@ -150,14 +159,15 @@ impl PdfCodec {
     fn render_pages_winrt<F>(
         bytes: &[u8],
         dpi: u32,
+        max_pages: usize,
         limits: &DecodeLimits,
         on_page: &mut F,
     ) -> Result<usize, RenderError>
     where
         F: FnMut(usize, usize, DecodedImage) -> Result<(), ConversionError>,
     {
-        use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
-        use windows::Storage::Streams::{DataReader, DataWriter, InMemoryRandomAccessStream};
+        use windows::Data::Pdf::PdfDocument;
+        use windows::Storage::Streams::DataWriter;
         use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
         unsafe {
@@ -175,7 +185,7 @@ impl PdfCodec {
         let page_count = doc.PageCount()? as usize;
         let mut rendered = 0;
 
-        for page_idx in 0..page_count {
+        for page_idx in 0..page_count.min(max_pages) {
             let page = doc.GetPage(page_idx as u32)?;
             let size = page.Size()?;
             let (target_w, target_h) = fit_to_limits(
@@ -184,24 +194,7 @@ impl PdfCodec {
                 limits,
             );
 
-            let render_stream = InMemoryRandomAccessStream::new()?;
-            let options = PdfPageRenderOptions::new()?;
-            options.SetDestinationWidth(target_w)?;
-            options.SetDestinationHeight(target_h)?;
-            page.RenderWithOptionsToStreamAsync(&render_stream, &options)?
-                .get()?;
-
-            let stream_size = render_stream.Size()? as u32;
-            if stream_size == 0 {
-                continue;
-            }
-            render_stream.Seek(0)?;
-            let reader = DataReader::CreateDataReader(&render_stream)?;
-            reader.LoadAsync(stream_size)?.get()?;
-            let mut encoded = vec![0u8; stream_size as usize];
-            reader.ReadBytes(&mut encoded)?;
-
-            let Ok(img) = image::load_from_memory(&encoded) else {
+            let Ok(img) = image::load_from_memory(&render_page(&page, target_w, target_h)?) else {
                 continue;
             };
             let mut decoded = DecodedImage::from_dynamic(img, ImageFormat::Pdf);
@@ -217,6 +210,7 @@ impl PdfCodec {
     /// Fallback: extracts embedded image XObjects (typically scanned pages).
     fn extract_embedded_images<F>(
         bytes: &[u8],
+        max_pages: usize,
         limits: &DecodeLimits,
         on_page: &mut F,
     ) -> Result<usize, ConversionError>
@@ -227,17 +221,21 @@ impl PdfCodec {
             return Ok(0);
         };
 
-        let mut images = Vec::new();
-        for (_, page_id) in doc.get_pages() {
-            if let Ok(page_images) = doc.get_page_images(page_id) {
-                images.extend(page_images.into_iter().map(|img| img.content.to_vec()));
-            }
-        }
+        let images: Vec<&[u8]> = doc
+            .get_pages()
+            .into_values()
+            .filter_map(|page_id| doc.get_page_images(page_id).ok())
+            .flatten()
+            .map(|image| image.content)
+            .collect();
 
         let total = images.len();
         let mut count = 0;
         for content in images {
-            let Ok(img) = image::load_from_memory(&content) else {
+            if count >= max_pages {
+                break;
+            }
+            let Ok(img) = image::load_from_memory(content) else {
                 continue;
             };
             let decoded = DecodedImage::from_dynamic(img, ImageFormat::Pdf);
@@ -247,6 +245,30 @@ impl PdfCodec {
         }
         Ok(count)
     }
+}
+
+/// Renders a page to an encoded image. The renderer's own buffers are released
+/// on return, before the page is decoded and converted.
+fn render_page(page: &PdfPage, width: u32, height: u32) -> windows::core::Result<Vec<u8>> {
+    let options = PdfPageRenderOptions::new()?;
+    options.SetDestinationWidth(width)?;
+    options.SetDestinationHeight(height)?;
+    // The default PNG would be compressed only to be decompressed right after.
+    if width as u64 * height as u64 <= MAX_BMP_PIXELS {
+        options.SetBitmapEncoderId(BitmapEncoder::BmpEncoderId()?)?;
+    }
+    let stream = InMemoryRandomAccessStream::new()?;
+    page.RenderWithOptionsToStreamAsync(&stream, &options)?
+        .get()?;
+
+    let mut encoded = vec![0u8; stream.Size()? as usize];
+    stream.Seek(0)?;
+    let reader = DataReader::CreateDataReader(&stream)?;
+    for chunk in encoded.chunks_mut(READ_CHUNK_BYTES) {
+        reader.LoadAsync(chunk.len() as u32)?.get()?;
+        reader.ReadBytes(chunk)?;
+    }
+    Ok(encoded)
 }
 
 /// Error from the WinRT renderer: either the renderer itself failed (fall back to
@@ -284,10 +306,8 @@ impl ImageDecoder for PdfCodec {
     /// Decodes the first page at 300 DPI.
     fn decode(bytes: &[u8], limits: &DecodeLimits) -> Result<DecodedImage, ConversionError> {
         let mut first = None;
-        Self::render_pages(bytes, 300, limits, |_, _, page| {
-            if first.is_none() {
-                first = Some(page);
-            }
+        Self::render_pages(bytes, 300, 1, limits, |_, _, page| {
+            first = Some(page);
             Ok(())
         })?;
         first.ok_or_else(|| ConversionError::DecodeError("PDF document has no pages".to_string()))

@@ -90,7 +90,7 @@ unsafe extern "system" fn class_factory_create_instance(
         return CLASS_E_NOAGGREGATION;
     }
 
-    create_unified_extension(None, riid, ppv)
+    create_unified_extension(None, Default::default(), riid, ppv)
 }
 
 unsafe extern "system" fn class_factory_lock_server(_this: *mut c_void, flock: BOOL) -> HRESULT {

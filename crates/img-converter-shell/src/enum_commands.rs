@@ -1,6 +1,5 @@
-use crate::command::{create_unified_extension_with_files, SubCommandTarget};
+use crate::command::{create_unified_extension, Selection, SubCommandTarget};
 use std::ffi::c_void;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, S_FALSE, S_OK};
 use windows::Win32::UI::Shell::{
@@ -10,11 +9,11 @@ use windows_core::{IUnknown, Interface, GUID, HRESULT};
 
 #[repr(C)]
 pub struct EnumExplorerCommand {
-    pub vtbl: *const IEnumExplorerCommand_Vtbl,
-    pub ref_count: AtomicU32,
-    pub targets: Vec<SubCommandTarget>,
-    pub selected_files: Vec<PathBuf>,
-    pub current_index: AtomicUsize,
+    vtbl: *const IEnumExplorerCommand_Vtbl,
+    ref_count: AtomicU32,
+    targets: Vec<SubCommandTarget>,
+    selected_files: Selection,
+    current_index: AtomicUsize,
 }
 
 static ENUM_VTBL: IEnumExplorerCommand_Vtbl = IEnumExplorerCommand_Vtbl {
@@ -32,7 +31,7 @@ static ENUM_VTBL: IEnumExplorerCommand_Vtbl = IEnumExplorerCommand_Vtbl {
 impl EnumExplorerCommand {
     pub fn new(
         targets: Vec<SubCommandTarget>,
-        selected_files: Vec<PathBuf>,
+        selected_files: Selection,
     ) -> *mut EnumExplorerCommand {
         crate::inc_object_count();
         let obj = Box::new(EnumExplorerCommand {
@@ -48,7 +47,7 @@ impl EnumExplorerCommand {
 
 pub unsafe fn create_enum_explorer_command(
     targets: Vec<SubCommandTarget>,
-    selected_files: Vec<PathBuf>,
+    selected_files: Selection,
     riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
@@ -115,9 +114,9 @@ unsafe extern "system" fn enum_next(
     while fetched < celt && idx < targets.len() {
         let target = targets[idx];
         let mut sub_cmd_ptr = std::ptr::null_mut();
-        let hr = create_unified_extension_with_files(
+        let hr = create_unified_extension(
             Some(target),
-            &(*obj).selected_files,
+            (*obj).selected_files.clone(),
             &IExplorerCommand::IID,
             &mut sub_cmd_ptr,
         );

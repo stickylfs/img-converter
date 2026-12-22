@@ -31,42 +31,65 @@ pub fn apply_exif_orientation(mut image: DecodedImage) -> DecodedImage {
     }
 
     let bpp = image.format.bytes_per_pixel();
-    let src_w = image.width as usize;
-    let src_h = image.height as usize;
-    let swaps_axes = orientation >= 5;
-    let (dst_w, dst_h) = if swaps_axes {
-        (src_h, src_w)
-    } else {
-        (src_w, src_h)
-    };
-
-    // Maps a source pixel (x, y) to its destination coordinates.
-    let map = |x: usize, y: usize| -> (usize, usize) {
-        match orientation {
-            2 => (src_w - 1 - x, y),             // mirror horizontal
-            3 => (src_w - 1 - x, src_h - 1 - y), // rotate 180
-            4 => (x, src_h - 1 - y),             // mirror vertical
-            5 => (y, x),                         // transpose
-            6 => (src_h - 1 - y, x),             // rotate 90 CW
-            7 => (src_h - 1 - y, src_w - 1 - x), // transverse
-            _ => (y, src_w - 1 - x),             // 8: rotate 270 CW
+    let (width, height) = (image.width as usize, image.height as usize);
+    let stride = width * bpp;
+    match orientation {
+        // Mirror horizontal.
+        2 => image
+            .pixels
+            .chunks_exact_mut(stride)
+            .for_each(|row| reverse_pixels(row, bpp)),
+        // Rotate 180.
+        3 => reverse_pixels(&mut image.pixels, bpp),
+        // Mirror vertical.
+        4 => {
+            let (top, bottom) = image.pixels.split_at_mut(height / 2 * stride);
+            let bottom = bottom.chunks_exact_mut(stride).rev();
+            for (a, b) in top.chunks_exact_mut(stride).zip(bottom) {
+                a.swap_with_slice(b);
+            }
         }
-    };
-
-    let mut out = vec![0u8; image.pixels.len()];
-    for y in 0..src_h {
-        for x in 0..src_w {
-            let (dx, dy) = map(x, y);
-            let src = (y * src_w + x) * bpp;
-            let dst = (dy * dst_w + dx) * bpp;
-            out[dst..dst + bpp].copy_from_slice(&image.pixels[src..src + bpp]);
+        // Transpose, rotate 90 clockwise, transverse, rotate 270 clockwise.
+        _ => {
+            let (flip_x, flip_y) = (matches!(orientation, 6 | 7), matches!(orientation, 7 | 8));
+            image.pixels = transpose(&image.pixels, width, height, bpp, flip_x, flip_y);
+            std::mem::swap(&mut image.width, &mut image.height);
         }
     }
-
-    image.width = dst_w as u32;
-    image.height = dst_h as u32;
-    image.pixels = out;
     image
+}
+
+fn reverse_pixels(pixels: &mut [u8], bpp: usize) {
+    pixels.reverse();
+    pixels.chunks_exact_mut(bpp).for_each(<[u8]>::reverse);
+}
+
+/// Swaps rows and columns, optionally mirroring the result. Works in small
+/// tiles: following whole columns would miss the CPU cache on every pixel.
+fn transpose(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    bpp: usize,
+    flip_x: bool,
+    flip_y: bool,
+) -> Vec<u8> {
+    const TILE: usize = 32;
+    let mut out = vec![0u8; src.len()];
+    for tile_y in (0..height).step_by(TILE) {
+        for tile_x in (0..width).step_by(TILE) {
+            for y in tile_y..(tile_y + TILE).min(height) {
+                for x in tile_x..(tile_x + TILE).min(width) {
+                    let out_x = if flip_x { height - 1 - y } else { y };
+                    let out_y = if flip_y { width - 1 - x } else { x };
+                    let from = (y * width + x) * bpp;
+                    let to = (out_y * height + out_x) * bpp;
+                    out[to..to + bpp].copy_from_slice(&src[from..from + bpp]);
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -103,6 +126,10 @@ mod tests {
         assert_eq!(apply(1), (3, 2, vec![1, 2, 3, 4, 5, 6]));
         assert_eq!(apply(2), (3, 2, vec![3, 2, 1, 6, 5, 4]));
         assert_eq!(apply(3), (3, 2, vec![6, 5, 4, 3, 2, 1]));
+        // Pixels of several bytes keep their channel order.
+        let mut rgb = sample(3);
+        (rgb.width, rgb.height, rgb.format) = (2, 1, PixelFormat::Rgb8);
+        assert_eq!(apply_exif_orientation(rgb).pixels, [4, 5, 6, 1, 2, 3]);
         assert_eq!(apply(4), (3, 2, vec![4, 5, 6, 1, 2, 3]));
         assert_eq!(apply(5), (2, 3, vec![1, 4, 2, 5, 3, 6]));
         assert_eq!(apply(6), (2, 3, vec![4, 1, 5, 2, 6, 3]));

@@ -1,5 +1,5 @@
 use crate::codecs::wic::decode_wic;
-use crate::codecs::ImageDecoder;
+use crate::codecs::{decode_with_image_crate, ImageDecoder};
 use crate::decoded::DecodedImage;
 use crate::orientation::orientation_from_container;
 use image::ImageReader;
@@ -52,27 +52,26 @@ fn extract_embedded_preview(
 ) -> Result<Option<DecodedImage>, ConversionError> {
     let mut best: Option<(u64, usize)> = None;
 
-    let mut i = 0;
-    while i + 3 < bytes.len() {
-        if bytes[i] == 0xFF && bytes[i + 1] == 0xD8 && bytes[i + 2] == 0xFF {
-            // Only parse the header here; the full decode happens once for the winner.
-            let reader =
-                ImageReader::with_format(Cursor::new(&bytes[i..]), image::ImageFormat::Jpeg);
-            if let Ok((w, h)) = reader.into_dimensions() {
-                let pixels = w as u64 * h as u64;
-                if best.is_none_or(|(best_pixels, _)| pixels > best_pixels) {
-                    best = Some((pixels, i));
-                }
+    for (i, _) in bytes
+        .windows(3)
+        .enumerate()
+        .filter(|(_, w)| *w == [0xFF, 0xD8, 0xFF])
+    {
+        // Only parse the header here; the full decode happens once for the winner.
+        let reader = ImageReader::with_format(Cursor::new(&bytes[i..]), image::ImageFormat::Jpeg);
+        if let Ok((w, h)) = reader.into_dimensions() {
+            let pixels = w as u64 * h as u64;
+            if best.is_none_or(|(best_pixels, _)| pixels > best_pixels) {
+                best = Some((pixels, i));
             }
         }
-        i += 1;
     }
 
     let Some((_, offset)) = best.filter(|&(pixels, _)| pixels >= MIN_PREVIEW_PIXELS) else {
         return Ok(None);
     };
 
-    match crate::codecs::decode_with_image_crate(
+    match decode_with_image_crate(
         &bytes[offset..],
         image::ImageFormat::Jpeg,
         ImageFormat::Raw,

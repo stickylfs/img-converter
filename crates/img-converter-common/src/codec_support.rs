@@ -1,6 +1,5 @@
 //! Detection of optional Windows Imaging Component (WIC) codecs.
 
-use serde::{Deserialize, Serialize};
 use windows::core::Interface;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICBitmapDecoderInfo,
@@ -23,7 +22,7 @@ pub const RAW_EXTENSION_STORE_URL: &str = "ms-windows-store://pdp/?ProductId=9NC
 pub const HEIF_EXTENSION_STORE_URL: &str = "ms-windows-store://pdp/?ProductId=9PMMSR1CGPWG";
 
 /// Optional Windows codecs used to read some input formats.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowsCodec {
     /// "AV1 Video Extension": AVIF.
     Av1,

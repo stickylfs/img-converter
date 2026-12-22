@@ -3,6 +3,16 @@
 All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-22
+
+### Changed
+- PDF pages convert to images up to twice as fast.
+- Lower memory use: opaque or transparent images are normalized in place, and pixels are no longer copied when the encoder can read them directly (up to a third less in PNG to JPEG).
+- The context menu opens much faster with large selections (about 50 times with 300 files) and reads the settings once per menu.
+- Rotating photos by their EXIF orientation is friendlier to the CPU cache.
+- Converted files are identical to those of 1.0.0.
+- Smaller, simpler code in the app, the Explorer extension and the installer.
+
 ## [1.0.0] - 2026-10-13
 
 First public release.

@@ -1,10 +1,9 @@
 use crate::codecs::wic::decode_wic;
-use crate::codecs::EncodeOptions;
-use crate::codecs::{ImageDecoder, ImageEncoder};
+use crate::codecs::{EncodeOptions, ImageDecoder, ImageEncoder};
 use crate::decoded::DecodedImage;
 use img_converter_common::{ConversionError, DecodeLimits, ImageFormat, WindowsCodec};
 use imgref::Img;
-use rgb::{RGB8, RGBA8};
+use rgb::FromSlice;
 
 pub struct AvifCodec;
 
@@ -36,19 +35,9 @@ impl ImageEncoder for AvifCodec {
         let (width, height) = (image.width as usize, image.height as usize);
 
         let encoded = if image.has_alpha() {
-            let pixels: Vec<RGBA8> = image
-                .to_rgba8()
-                .chunks_exact(4)
-                .map(|c| RGBA8::new(c[0], c[1], c[2], c[3]))
-                .collect();
-            encoder.encode_rgba(Img::new(pixels.as_slice(), width, height))
+            encoder.encode_rgba(Img::new(image.to_rgba8().as_rgba(), width, height))
         } else {
-            let pixels: Vec<RGB8> = image
-                .to_rgb8_raw()
-                .chunks_exact(3)
-                .map(|c| RGB8::new(c[0], c[1], c[2]))
-                .collect();
-            encoder.encode_rgb(Img::new(pixels.as_slice(), width, height))
+            encoder.encode_rgb(Img::new(image.to_rgb8_raw().as_rgb(), width, height))
         };
 
         encoded

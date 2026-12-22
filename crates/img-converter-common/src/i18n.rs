@@ -1,10 +1,7 @@
 use crate::codec_support::WindowsCodec;
 use crate::error::FailureKind;
 use crate::format::ImageFormat;
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LanguageMode {
     #[default]
     Auto,
@@ -24,7 +21,7 @@ impl std::str::FromStr for LanguageMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Language {
     #[default]
     En,

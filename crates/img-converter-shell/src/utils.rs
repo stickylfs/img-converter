@@ -1,15 +1,39 @@
 use img_converter_common::{ConversionMatrix, ImageFormat, IniConfig};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use windows::core::{HRESULT, PWSTR};
 use windows::Win32::Foundation::E_OUTOFMEMORY;
-use windows::Win32::System::Com::CoTaskMemAlloc;
-use windows::Win32::UI::Shell::{IShellItemArray, SIGDN_FILESYSPATH};
+use windows::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree};
+use windows::Win32::UI::Shell::{IShellItem, IShellItemArray, SIGDN_FILESYSPATH};
+
+/// How long a loaded configuration is reused: Explorer asks for the title, state
+/// and icon of every entry each time a menu opens.
+const CONFIG_LIFETIME: Duration = Duration::from_secs(1);
+
+/// The user configuration, read from disk at most once per menu.
+pub fn config() -> Arc<IniConfig> {
+    static CACHE: Mutex<Option<(Instant, Arc<IniConfig>)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    match &*cache {
+        Some((loaded, config)) if loaded.elapsed() < CONFIG_LIFETIME => config.clone(),
+        _ => {
+            let config = Arc::new(IniConfig::load_or_default());
+            *cache = Some((Instant::now(), config.clone()));
+            config
+        }
+    }
+}
+
+/// Encodes a string as NUL-terminated UTF-16.
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
 
 /// Allocates and copies a UTF-16 string using CoTaskMemAlloc for Windows COM return values.
 pub unsafe fn alloc_co_task_str(s: &str) -> Result<PWSTR, HRESULT> {
-    let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes = wide.len() * std::mem::size_of::<u16>();
-    let ptr = CoTaskMemAlloc(bytes) as *mut u16;
+    let wide = wide(s);
+    let ptr = CoTaskMemAlloc(std::mem::size_of_val(wide.as_slice())) as *mut u16;
     if ptr.is_null() {
         return Err(E_OUTOFMEMORY);
     }
@@ -17,51 +41,49 @@ pub unsafe fn alloc_co_task_str(s: &str) -> Result<PWSTR, HRESULT> {
     Ok(PWSTR(ptr))
 }
 
-/// Extracts file paths from an IShellItemArray.
-pub unsafe fn get_paths_from_item_array(items: Option<&IShellItemArray>) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    let Some(item_array) = items else {
-        return paths;
-    };
-
-    let count = match item_array.GetCount() {
-        Ok(c) => c,
-        Err(_) => return paths,
-    };
-
-    for i in 0..count {
-        if let Ok(item) = item_array.GetItemAt(i) {
-            if let Ok(path_ptr) = item.GetDisplayName(SIGDN_FILESYSPATH) {
-                let path_str = path_ptr.to_string().unwrap_or_default();
-                if !path_str.is_empty() {
-                    paths.push(PathBuf::from(path_str));
-                }
-                windows::Win32::System::Com::CoTaskMemFree(Some(path_ptr.as_ptr() as *const _));
-            }
-        }
-    }
-
-    paths
+unsafe fn item_path(item: &IShellItem) -> Option<PathBuf> {
+    let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+    let path = name.to_string().unwrap_or_default();
+    CoTaskMemFree(Some(name.as_ptr().cast()));
+    (!path.is_empty()).then(|| path.into())
 }
 
-/// Computes the intersection of available target formats for a list of file paths with whitelist filtering.
-pub fn get_available_targets_for_files(paths: &[PathBuf]) -> Vec<ImageFormat> {
-    if paths.is_empty() {
+/// Extracts file paths from an IShellItemArray.
+pub unsafe fn get_paths_from_item_array(items: Option<&IShellItemArray>) -> Vec<PathBuf> {
+    let Some(items) = items else {
         return Vec::new();
-    }
+    };
+    (0..items.GetCount().unwrap_or(0))
+        .filter_map(|i| item_path(&items.GetItemAt(i).ok()?))
+        .collect()
+}
 
-    let mut formats = Vec::with_capacity(paths.len());
-    for p in paths {
-        if let Some(fmt) = ImageFormat::from_path(p) {
-            formats.push(fmt);
-        } else {
-            // Non-supported file in selection -> hide context menu
-            return Vec::new();
+/// Whether `files` were read from the same selection as `items`, told by the
+/// number of files and the first and last ones: reading every path is slow for
+/// large selections.
+pub unsafe fn is_same_selection(items: &IShellItemArray, files: &[PathBuf]) -> bool {
+    let (Some(first), Some(last)) = (files.first(), files.last()) else {
+        return false;
+    };
+    let count = items.GetCount().unwrap_or(0);
+    let is_item = |i: u32, path: &PathBuf| {
+        items
+            .GetItemAt(i)
+            .is_ok_and(|item| item_path(&item).as_ref() == Some(path))
+    };
+    count as usize == files.len() && is_item(0, first) && is_item(count - 1, last)
+}
+
+/// Target formats offered for a selection. None when it includes an unsupported file.
+pub fn get_available_targets_for_files(paths: &[PathBuf]) -> Vec<ImageFormat> {
+    let formats: Option<Vec<ImageFormat>> =
+        paths.iter().map(|p| ImageFormat::from_path(p)).collect();
+    match formats {
+        Some(formats) if !formats.is_empty() => {
+            ConversionMatrix::get_targets_for_selection_with_config(&formats, &config())
         }
+        _ => Vec::new(),
     }
-
-    let config = IniConfig::load_or_default();
-    ConversionMatrix::get_targets_for_selection_with_config(&formats, &config)
 }
 
 /// Returns the context menu icon bitmap, created once and kept for the lifetime of
@@ -93,7 +115,7 @@ unsafe fn create_app_icon_bitmap() -> windows::Win32::Graphics::Gdi::HBITMAP {
 
     let mut hicon = HICON::default();
 
-    // 1. Primary: Load embedded icon resource #1 from our own DLL module instance
+    // Icon resource of this DLL, or app.ico next to it.
     let hinst = crate::get_instance_handle();
     if !hinst.0.is_null() {
         #[allow(clippy::manual_dangling_ptr)]
@@ -111,15 +133,10 @@ unsafe fn create_app_icon_bitmap() -> windows::Win32::Graphics::Gdi::HBITMAP {
         }
     }
 
-    // 2. Fallback: app.ico shipped next to the DLL
     if hicon.0.is_null() {
         if let Some(dir) = crate::module_dir() {
             let ico_path = dir.join("app.ico");
-            let wide: Vec<u16> = ico_path
-                .to_string_lossy()
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let wide = wide(&ico_path.to_string_lossy());
             if let Ok(handle) = LoadImageW(
                 None,
                 PCWSTR(wide.as_ptr()),

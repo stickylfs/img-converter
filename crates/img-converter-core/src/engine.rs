@@ -194,7 +194,7 @@ impl ImageEngine {
         image.drop_opaque_alpha();
         let image = apply_exif_orientation(image);
         if !target_format.supports_alpha() && image.has_alpha() {
-            composite_transparency(&image, transparency)
+            composite_transparency(image, transparency)
         } else {
             image
         }
@@ -288,28 +288,38 @@ impl ImageEngine {
         let mut first_output: Option<PathBuf> = None;
         let mut written = 0u64;
 
-        PdfCodec::render_pages(bytes, dpi, &request.limits, |index, total, page| {
-            let (dir, page_stem) = if total <= 1 {
-                (output_dir.to_path_buf(), stem.to_string())
-            } else {
-                let dir = if request.pdf_create_subfolder {
-                    output_dir.join(stem)
+        PdfCodec::render_pages(
+            bytes,
+            dpi,
+            usize::MAX,
+            &request.limits,
+            |index, total, page| {
+                let (dir, page_stem) = if total <= 1 {
+                    (output_dir.to_path_buf(), stem.to_string())
                 } else {
-                    output_dir.to_path_buf()
+                    let dir = if request.pdf_create_subfolder {
+                        output_dir.join(stem)
+                    } else {
+                        output_dir.to_path_buf()
+                    };
+                    let width = total.to_string().len().max(2);
+                    (dir, format!("{}_page_{:0width$}", stem, index + 1))
                 };
-                let width = total.to_string().len().max(2);
-                (dir, format!("{}_page_{:0width$}", stem, index + 1))
-            };
 
-            let prepared = Self::prepare(page, request.target_format, request.transparency);
-            let encoded = Self::encode_image(&prepared, request.target_format, &options)?;
-            let reservation =
-                reserve_destination(&dir, &page_stem, request.target_format, request.collision)?;
-            let path = reservation.commit(&encoded)?;
-            written += encoded.len() as u64;
-            first_output.get_or_insert(path);
-            Ok(())
-        })?;
+                let prepared = Self::prepare(page, request.target_format, request.transparency);
+                let encoded = Self::encode_image(&prepared, request.target_format, &options)?;
+                let reservation = reserve_destination(
+                    &dir,
+                    &page_stem,
+                    request.target_format,
+                    request.collision,
+                )?;
+                let path = reservation.commit(&encoded)?;
+                written += encoded.len() as u64;
+                first_output.get_or_insert(path);
+                Ok(())
+            },
+        )?;
 
         first_output
             .map(|path| (path, written))
@@ -337,6 +347,7 @@ impl ImageEngine {
                     PdfCodec::render_pages(
                         &bytes,
                         PDF_MERGE_DPI,
+                        usize::MAX,
                         &request.limits,
                         |_, _, page| {
                             let page = Self::prepare(page, ImageFormat::Pdf, request.transparency);

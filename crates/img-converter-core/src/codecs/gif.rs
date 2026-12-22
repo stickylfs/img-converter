@@ -1,5 +1,4 @@
-use crate::codecs::{decode_with_image_crate, EncodeOptions};
-use crate::codecs::{ImageDecoder, ImageEncoder};
+use crate::codecs::{decode_with_image_crate, EncodeOptions, ImageDecoder, ImageEncoder};
 use crate::decoded::DecodedImage;
 use image::codecs::gif::GifEncoder;
 use img_converter_common::{ConversionError, DecodeLimits, ImageFormat};

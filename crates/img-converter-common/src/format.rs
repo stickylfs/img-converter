@@ -1,11 +1,9 @@
-use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 
 /// Supported image formats for the converter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ImageFormat {
     Avif,
     Bmp,
@@ -27,27 +25,6 @@ pub enum ImageFormat {
 }
 
 impl ImageFormat {
-    /// List of all supported input formats.
-    pub const INPUT_FORMATS: &'static [ImageFormat] = &[
-        ImageFormat::Avif,
-        ImageFormat::Bmp,
-        ImageFormat::Dds,
-        ImageFormat::Exr,
-        ImageFormat::Gif,
-        ImageFormat::Hdr,
-        ImageFormat::Heic,
-        ImageFormat::Ico,
-        ImageFormat::Jfif,
-        ImageFormat::Jpeg,
-        ImageFormat::Pdf,
-        ImageFormat::Png,
-        ImageFormat::Raw,
-        ImageFormat::Svg,
-        ImageFormat::Tga,
-        ImageFormat::Tiff,
-        ImageFormat::Webp,
-    ];
-
     /// List of all supported output formats in alphabetical order.
     pub const OUTPUT_FORMATS: &'static [ImageFormat] = &[
         ImageFormat::Avif,
@@ -110,97 +87,53 @@ impl ImageFormat {
         }
     }
 
-    /// Returns standard MIME type string.
-    pub fn mime_type(&self) -> &'static str {
-        match self {
-            ImageFormat::Jpeg | ImageFormat::Jfif => "image/jpeg",
-            ImageFormat::Png => "image/png",
-            ImageFormat::Webp => "image/webp",
-            ImageFormat::Avif => "image/avif",
-            ImageFormat::Svg => "image/svg+xml",
-            ImageFormat::Gif => "image/gif",
-            ImageFormat::Ico => "image/x-icon",
-            ImageFormat::Bmp => "image/bmp",
-            ImageFormat::Tiff => "image/tiff",
-            ImageFormat::Tga => "image/x-targa",
-            ImageFormat::Dds => "image/vnd-ms.dds",
-            ImageFormat::Hdr => "image/vnd.radiance",
-            ImageFormat::Exr => "image/x-exr",
-            ImageFormat::Heic => "image/heic",
-            ImageFormat::Raw => "image/x-dcraw",
-            ImageFormat::Pdf => "application/pdf",
-        }
-    }
-
     /// Whether this format supports an alpha (transparency) channel.
     pub fn supports_alpha(&self) -> bool {
-        match self {
+        !matches!(
+            self,
             ImageFormat::Jpeg
-            | ImageFormat::Jfif
-            | ImageFormat::Bmp
-            | ImageFormat::Hdr
-            | ImageFormat::Raw
-            | ImageFormat::Pdf => false,
-            ImageFormat::Png
-            | ImageFormat::Webp
-            | ImageFormat::Avif
-            | ImageFormat::Svg
-            | ImageFormat::Gif
-            | ImageFormat::Ico
-            | ImageFormat::Tiff
-            | ImageFormat::Tga
-            | ImageFormat::Dds
-            | ImageFormat::Exr
-            | ImageFormat::Heic => true,
-        }
+                | ImageFormat::Jfif
+                | ImageFormat::Bmp
+                | ImageFormat::Hdr
+                | ImageFormat::Raw
+                | ImageFormat::Pdf
+        )
     }
 
-    /// Fast detection of image format purely based on file extension.
+    /// Format of a file extension or format name, ignoring case and a leading dot.
     pub fn from_extension(ext: &str) -> Option<ImageFormat> {
-        let clean = ext.trim_start_matches('.').trim();
-        if clean.eq_ignore_ascii_case("jpg") || clean.eq_ignore_ascii_case("jpeg") {
-            Some(ImageFormat::Jpeg)
-        } else if clean.eq_ignore_ascii_case("jfif") {
-            Some(ImageFormat::Jfif)
-        } else if clean.eq_ignore_ascii_case("png") {
-            Some(ImageFormat::Png)
-        } else if clean.eq_ignore_ascii_case("webp") {
-            Some(ImageFormat::Webp)
-        } else if clean.eq_ignore_ascii_case("avif") {
-            Some(ImageFormat::Avif)
-        } else if clean.eq_ignore_ascii_case("svg") {
-            Some(ImageFormat::Svg)
-        } else if clean.eq_ignore_ascii_case("gif") {
-            Some(ImageFormat::Gif)
-        } else if clean.eq_ignore_ascii_case("ico") {
-            Some(ImageFormat::Ico)
-        } else if clean.eq_ignore_ascii_case("bmp") {
-            Some(ImageFormat::Bmp)
-        } else if clean.eq_ignore_ascii_case("tiff") || clean.eq_ignore_ascii_case("tif") {
-            Some(ImageFormat::Tiff)
-        } else if clean.eq_ignore_ascii_case("tga") {
-            Some(ImageFormat::Tga)
-        } else if clean.eq_ignore_ascii_case("dds") {
-            Some(ImageFormat::Dds)
-        } else if clean.eq_ignore_ascii_case("hdr") {
-            Some(ImageFormat::Hdr)
-        } else if clean.eq_ignore_ascii_case("exr") {
-            Some(ImageFormat::Exr)
-        } else if clean.eq_ignore_ascii_case("heic") || clean.eq_ignore_ascii_case("heif") {
-            Some(ImageFormat::Heic)
-        } else if clean.eq_ignore_ascii_case("cr2")
-            || clean.eq_ignore_ascii_case("cr3")
-            || clean.eq_ignore_ascii_case("nef")
-            || clean.eq_ignore_ascii_case("arw")
-            || clean.eq_ignore_ascii_case("dng")
-            || clean.eq_ignore_ascii_case("raw")
-        {
-            Some(ImageFormat::Raw)
-        } else if clean.eq_ignore_ascii_case("pdf") {
-            Some(ImageFormat::Pdf)
-        } else {
-            None
-        }
+        const EXTENSIONS: &[(&str, ImageFormat)] = &[
+            ("jpg", ImageFormat::Jpeg),
+            ("jpeg", ImageFormat::Jpeg),
+            ("jfif", ImageFormat::Jfif),
+            ("png", ImageFormat::Png),
+            ("webp", ImageFormat::Webp),
+            ("avif", ImageFormat::Avif),
+            ("svg", ImageFormat::Svg),
+            ("gif", ImageFormat::Gif),
+            ("ico", ImageFormat::Ico),
+            ("bmp", ImageFormat::Bmp),
+            ("tiff", ImageFormat::Tiff),
+            ("tif", ImageFormat::Tiff),
+            ("tga", ImageFormat::Tga),
+            ("dds", ImageFormat::Dds),
+            ("hdr", ImageFormat::Hdr),
+            ("exr", ImageFormat::Exr),
+            ("heic", ImageFormat::Heic),
+            ("heif", ImageFormat::Heic),
+            ("cr2", ImageFormat::Raw),
+            ("cr3", ImageFormat::Raw),
+            ("nef", ImageFormat::Raw),
+            ("arw", ImageFormat::Raw),
+            ("dng", ImageFormat::Raw),
+            ("raw", ImageFormat::Raw),
+            ("pdf", ImageFormat::Pdf),
+        ];
+        let ext = ext.trim().trim_start_matches('.');
+        EXTENSIONS
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(ext))
+            .map(|&(_, format)| format)
     }
 
     /// Fast detection of image format from file path extension.
@@ -311,27 +244,7 @@ impl FromStr for ImageFormat {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let clean = s.trim().to_ascii_lowercase();
-        match clean.as_str() {
-            "jpg" | "jpeg" => Ok(ImageFormat::Jpeg),
-            "jfif" => Ok(ImageFormat::Jfif),
-            "png" => Ok(ImageFormat::Png),
-            "webp" => Ok(ImageFormat::Webp),
-            "avif" => Ok(ImageFormat::Avif),
-            "svg" => Ok(ImageFormat::Svg),
-            "gif" => Ok(ImageFormat::Gif),
-            "ico" => Ok(ImageFormat::Ico),
-            "bmp" => Ok(ImageFormat::Bmp),
-            "tiff" | "tif" => Ok(ImageFormat::Tiff),
-            "tga" => Ok(ImageFormat::Tga),
-            "dds" => Ok(ImageFormat::Dds),
-            "hdr" => Ok(ImageFormat::Hdr),
-            "exr" => Ok(ImageFormat::Exr),
-            "heic" | "heif" => Ok(ImageFormat::Heic),
-            "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng" => Ok(ImageFormat::Raw),
-            "pdf" => Ok(ImageFormat::Pdf),
-            _ => Err(format!("Unsupported format '{}'", s)),
-        }
+        Self::from_extension(s).ok_or_else(|| format!("Unsupported format '{s}'"))
     }
 }
 
@@ -341,79 +254,35 @@ mod tests {
 
     #[test]
     fn test_format_extensions() {
-        assert_eq!(ImageFormat::from_extension("jpg"), Some(ImageFormat::Jpeg));
-        assert_eq!(ImageFormat::from_extension("jfif"), Some(ImageFormat::Jfif));
-        assert_eq!(
-            ImageFormat::from_extension(".JPEG"),
-            Some(ImageFormat::Jpeg)
-        );
-        assert_eq!(ImageFormat::from_extension("png"), Some(ImageFormat::Png));
-        assert_eq!(ImageFormat::from_extension("webp"), Some(ImageFormat::Webp));
-        assert_eq!(ImageFormat::from_extension("avif"), Some(ImageFormat::Avif));
-        assert_eq!(ImageFormat::from_extension("svg"), Some(ImageFormat::Svg));
-        assert_eq!(ImageFormat::from_extension("gif"), Some(ImageFormat::Gif));
-        assert_eq!(ImageFormat::from_extension("ico"), Some(ImageFormat::Ico));
-        assert_eq!(ImageFormat::from_extension("bmp"), Some(ImageFormat::Bmp));
-        assert_eq!(ImageFormat::from_extension("tiff"), Some(ImageFormat::Tiff));
-        assert_eq!(ImageFormat::from_extension("tif"), Some(ImageFormat::Tiff));
-        assert_eq!(ImageFormat::from_extension("tga"), Some(ImageFormat::Tga));
-        assert_eq!(ImageFormat::from_extension("dds"), Some(ImageFormat::Dds));
-        assert_eq!(ImageFormat::from_extension("hdr"), Some(ImageFormat::Hdr));
-        assert_eq!(ImageFormat::from_extension("exr"), Some(ImageFormat::Exr));
-        assert_eq!(ImageFormat::from_extension("heic"), Some(ImageFormat::Heic));
-        assert_eq!(ImageFormat::from_extension("heif"), Some(ImageFormat::Heic));
-        assert_eq!(ImageFormat::from_extension("cr2"), Some(ImageFormat::Raw));
-        assert_eq!(ImageFormat::from_extension("cr3"), Some(ImageFormat::Raw));
-        assert_eq!(ImageFormat::from_extension("nef"), Some(ImageFormat::Raw));
-        assert_eq!(ImageFormat::from_extension("arw"), Some(ImageFormat::Raw));
-        assert_eq!(ImageFormat::from_extension("dng"), Some(ImageFormat::Raw));
-        assert_eq!(ImageFormat::from_extension("pdf"), Some(ImageFormat::Pdf));
+        for (ext, format) in [
+            ("jpg", ImageFormat::Jpeg),
+            (".JPEG", ImageFormat::Jpeg),
+            ("tif", ImageFormat::Tiff),
+            ("heif", ImageFormat::Heic),
+            ("NEF", ImageFormat::Raw),
+        ] {
+            assert_eq!(ImageFormat::from_extension(ext), Some(format));
+        }
         assert_eq!(ImageFormat::from_extension("xyz"), None);
+        for &format in ImageFormat::OUTPUT_FORMATS {
+            assert_eq!(format.extension().parse(), Ok(format));
+        }
     }
 
     #[test]
     fn test_magic_bytes() {
-        let jpeg_magic = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
-        assert_eq!(
-            ImageFormat::detect_from_bytes(&jpeg_magic),
-            Some(ImageFormat::Jpeg)
-        );
-
-        let png_magic = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00];
-        assert_eq!(
-            ImageFormat::detect_from_bytes(&png_magic),
-            Some(ImageFormat::Png)
-        );
-
-        let webp_magic = b"RIFF\x20\x00\x00\x00WEBPVP8 ";
-        assert_eq!(
-            ImageFormat::detect_from_bytes(webp_magic),
-            Some(ImageFormat::Webp)
-        );
-
-        let bmp_magic = [0x42, 0x4D, 0x00, 0x10];
-        assert_eq!(
-            ImageFormat::detect_from_bytes(&bmp_magic),
-            Some(ImageFormat::Bmp)
-        );
-
-        let tiff_magic = [0x49, 0x49, 0x2A, 0x00, 0x08, 0x00];
-        assert_eq!(
-            ImageFormat::detect_from_bytes(&tiff_magic),
-            Some(ImageFormat::Tiff)
-        );
-
-        let pdf_magic = b"%PDF-1.7\r\n";
-        assert_eq!(
-            ImageFormat::detect_from_bytes(pdf_magic),
-            Some(ImageFormat::Pdf)
-        );
-
-        let jfif_magic = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00";
-        assert_eq!(
-            ImageFormat::detect_from_bytes(jfif_magic),
-            Some(ImageFormat::Jpeg)
-        );
+        let cases: [(&[u8], ImageFormat); 7] = [
+            (b"\xFF\xD8\xFF\xE0\x00\x10", ImageFormat::Jpeg),
+            (b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00", ImageFormat::Jpeg),
+            (b"\x89PNG\r\n\x1a\n\x00", ImageFormat::Png),
+            (b"RIFF\x20\x00\x00\x00WEBPVP8 ", ImageFormat::Webp),
+            (b"BM\x00\x10", ImageFormat::Bmp),
+            (b"II\x2A\x00\x08\x00", ImageFormat::Tiff),
+            (b"%PDF-1.7\r\n", ImageFormat::Pdf),
+        ];
+        for (bytes, format) in cases {
+            assert_eq!(ImageFormat::detect_from_bytes(bytes), Some(format));
+        }
     }
 
     fn ftyp(major: &[u8; 4], compatible: &[&[u8; 4]]) -> Vec<u8> {

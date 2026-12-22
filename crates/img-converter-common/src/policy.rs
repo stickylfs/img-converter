@@ -1,10 +1,7 @@
-use serde::{Deserialize, Serialize};
-
 /// Policy for handling transparency (alpha channel) when converting
 /// an image with transparency (e.g. PNG, WebP) to a format without
 /// native alpha support (e.g. JPEG).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TransparencyPolicy {
     /// Composite over solid white (#FFFFFF). Default policy.
     #[default]
@@ -25,8 +22,7 @@ impl TransparencyPolicy {
 }
 
 /// Policy for resolving filename collisions when the target file already exists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CollisionPolicy {
     /// If photo.webp exists, write to photo (1).webp, photo (2).webp, etc.
     #[default]
@@ -38,8 +34,7 @@ pub enum CollisionPolicy {
 }
 
 /// Policy for preserving metadata across conversions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MetadataPolicy {
     /// Preserve EXIF and ICC profiles when the target format and codec support it.
     #[default]
